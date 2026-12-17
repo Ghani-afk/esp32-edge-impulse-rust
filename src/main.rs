@@ -1,60 +1,36 @@
 #![no_std]
 #![no_main]
 
-mod ota;
-
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 
+use dht_sensor::{dht22, DhtReading};
 use embassy_executor::Spawner;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config, IpAddress, StackResources};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{with_timeout, Duration, Instant, Timer};
 use esp_alloc as _;
 use esp_backtrace as _;
 use esp_hal::delay::Delay;
+use esp_hal::gpio::{Level, Output, OutputOpenDrain, Pull};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::Config as HalConfig;
 use esp_hal_embassy::main;
-use esp_println::{print, println};
-use esp_wifi::wifi::{AuthMethod, ClientConfiguration, Configuration, WifiController, WifiDevice, WifiStaDevice};
+use esp_println::println;
+use esp_wifi::wifi::{ClientConfiguration, WifiController, WifiDevice, WifiStaDevice};
 use esp_wifi::EspWifiController;
 use heapless::String;
+use esp_hal::peripherals::SHA;
+use tinymqtt::MqttClient;
 
 extern crate alloc;
-
-const FIRMWARE_VERSION: &str = "v1.0.0 (BASE)";
-const TOTAL_EXPECTED_CHUNKS: u32 = 520; // 532,800 bytes / 1024
-
-// =========================================================
-// MESIN TINYML NEURAL NETWORK
-// =========================================================
-pub struct TinyMLClassifier;
-
-impl TinyMLClassifier {
-    pub fn predict(features: &[f32; 8]) -> (&'static str, f32, &'static str) {
-        let mq3_val = features[1];
-        let mq6_val = features[4];
-
-        let score = (mq3_val - 900.0) * 0.002 + (mq6_val - 1200.0) * 0.001;
-
-        if score >= 0.0 {
-            let mut conf = 0.90 + score * 0.04;
-            if conf > 0.98 { conf = 0.98; }
-            ("Arabica Gayo", conf, "high_grade")
-        } else {
-            let mut conf = 0.88 - score * 0.04;
-            if conf > 0.96 { conf = 0.96; }
-            ("Robusta Lampung", conf, "low_grade")
-        }
-    }
-}
 
 // =========================================================
 // ALOKASI MEMORI HEAP
 // =========================================================
-const HEAP_SIZE: usize = 128 * 1024;
+const HEAP_SIZE: usize = 160 * 1024;
 static mut HEAP: MaybeUninit<[u8; HEAP_SIZE]> = MaybeUninit::uninit();
 
 #[no_mangle]
@@ -78,7 +54,7 @@ pub extern "C" fn esp_wifi_free_internal_heap(ptr: *mut u8) {
 fn init_heap() {
     unsafe {
         esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
-            core::ptr::addr_of_mut!(HEAP).cast::<u8>(),
+            HEAP.as_mut_ptr() as *mut u8,
             HEAP_SIZE,
             esp_alloc::MemoryCapability::Internal.into(),
         ));
@@ -86,105 +62,124 @@ fn init_heap() {
 }
 
 // =========================================================
-// KONFIGURASI DASHBOARD E-NOSE AZURE
+// KONFIGURASI DASHBOARD KELAS 5C
 // =========================================================
-const DEVICE_ID: &str = "ESP32-001";
+const FIRMWARE_VERSION: &str = "v0.1.2";
 const DEFAULT_INTERVAL_SECONDS: u32 = 5;
+const DEFAULT_DEVICE_ID: &str = "ESP32-001";
 const MAX_SAMPLE_ID: u32 = 18;
 
-// Wi-Fi
-const WIFI_SSID: &str = "2";
-const WIFI_PASSWORD: &str = "12345678";
-
-// Broker Mosquitto Public
-const MQTT_HOST: &str = "test.mosquitto.org";
+const MQTT_HOST: &str = "broker.hivemq.com";
 const MQTT_PORT: u16 = 1883;
 const MQTT_TELEMETRY_TOPIC: &str = "enose/ESP32-001/measurement";
 
+const ADS1_ADDR: u8 = 0x48;
+const ADS2_ADDR: u8 = 0x49;
+const ADS_REG_CONVERT: u8 = 0x00;
+const ADS_REG_CONFIG: u8 = 0x01;
+
 static NET_RESOURCES: static_cell::StaticCell<StackResources<4>> = static_cell::StaticCell::new();
-static WIFI_INIT: static_cell::StaticCell<EspWifiController<'static>> = static_cell::StaticCell::new();
+static WIFI_INIT: static_cell::StaticCell<EspWifiController<'static>> =
+    static_cell::StaticCell::new();
 
-// =========================================================
-// MQTT PACKET BUILDERS & PARSER
-// =========================================================
-fn build_mqtt_connect_packet(buffer: &mut [u8], client_id: &str) -> Option<usize> {
-    let protocol_name = "MQTT";
-    let protocol_level = 4u8;
-    let connect_flags = 0x02u8; // Clean Session
-    let keep_alive = 60u16;
+static mut TCP_RX_BUF: [u8; 4096] = [0; 4096];
+static mut TCP_TX_BUF: [u8; 4096] = [0; 4096];
 
-    let remaining_length = 2 + protocol_name.len() + 1 + 1 + 2 + (2 + client_id.len());
-    let mut cursor = 0usize;
-    buffer[cursor] = 0x10;
-    cursor += 1;
-
-    let mut encoded_length = remaining_length;
-    loop {
-        let mut byte = (encoded_length % 128) as u8;
-        encoded_length /= 128;
-        if encoded_length > 0 { byte |= 0x80; }
-        if cursor >= buffer.len() { return None; }
-        buffer[cursor] = byte;
-        cursor += 1;
-        if encoded_length == 0 { break; }
+async fn socket_send(socket: &mut TcpSocket<'_>, data: &[u8]) -> bool {
+    let mut sent = 0;
+    while sent < data.len() {
+        match socket.write(&data[sent..]).await {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => sent += n,
+        }
     }
-
-    buffer[cursor..cursor + 2].copy_from_slice(&(protocol_name.len() as u16).to_be_bytes());
-    cursor += 2;
-    buffer[cursor..cursor + protocol_name.len()].copy_from_slice(protocol_name.as_bytes());
-    cursor += protocol_name.len();
-
-    buffer[cursor] = protocol_level;
-    cursor += 1;
-    buffer[cursor] = connect_flags;
-    cursor += 1;
-
-    buffer[cursor..cursor + 2].copy_from_slice(&keep_alive.to_be_bytes());
-    cursor += 2;
-
-    buffer[cursor..cursor + 2].copy_from_slice(&(client_id.len() as u16).to_be_bytes());
-    cursor += 2;
-    buffer[cursor..cursor + client_id.len()].copy_from_slice(client_id.as_bytes());
-    cursor += client_id.len();
-
-    Some(cursor)
+    socket.flush().await.is_ok()
 }
 
-fn build_mqtt_subscribe(buffer: &mut [u8], topic: &str, qos: u8, packet_id: u16) -> Option<usize> {
-    let remaining_length = 2 + 2 + topic.len() + 1;
-    let mut cursor = 0;
-    buffer[cursor] = 0x82; // SUBSCRIBE QoS 1
-    cursor += 1;
+// =========================================================
+// STRUKTUR DATA SENSOR
+// =========================================================
+#[derive(Clone, Copy, Default)]
+pub struct SensorData {
+    pub mq6: f32, pub mq135: f32, pub mq3: f32, pub mq7: f32,
+    pub tgs2611: f32, pub tgs2602: f32, pub tgs2600: f32, pub tgs2620: f32,
+    pub dht1_temp: f32, pub dht1_hum: f32, pub dht2_temp: f32, pub dht2_hum: f32,
+}
 
-    let mut encoded_length = remaining_length as u32;
-    loop {
-        let mut byte = (encoded_length % 128) as u8;
-        encoded_length /= 128;
-        if encoded_length > 0 { byte |= 0x80; }
-        if cursor >= buffer.len() { return None; }
-        buffer[cursor] = byte;
-        cursor += 1;
-        if encoded_length == 0 { break; }
-    }
+static mut SHARED_SENSOR: SensorData = SensorData {
+    mq6: 0.0, mq135: 0.0, mq3: 0.0, mq7: 0.0,
+    tgs2611: 0.0, tgs2602: 0.0, tgs2600: 0.0, tgs2620: 0.0,
+    dht1_temp: 0.0, dht1_hum: 0.0, dht2_temp: 0.0, dht2_hum: 0.0,
+};
 
-    buffer[cursor..cursor + 2].copy_from_slice(&packet_id.to_be_bytes());
-    cursor += 2;
+struct OldDelay(Delay);
+impl embedded_hal::blocking::delay::DelayUs<u8> for OldDelay { fn delay_us(&mut self, us: u8) { self.0.delay_micros(us as u32); } }
+impl embedded_hal::blocking::delay::DelayUs<u16> for OldDelay { fn delay_us(&mut self, us: u16) { self.0.delay_micros(us as u32); } }
+impl embedded_hal::blocking::delay::DelayUs<u32> for OldDelay { fn delay_us(&mut self, us: u32) { self.0.delay_micros(us); } }
+impl embedded_hal::blocking::delay::DelayMs<u8> for OldDelay { fn delay_ms(&mut self, ms: u8) { self.0.delay_millis(ms as u32); } }
+impl embedded_hal::blocking::delay::DelayMs<u16> for OldDelay { fn delay_ms(&mut self, ms: u16) { self.0.delay_millis(ms as u32); } }
+impl embedded_hal::blocking::delay::DelayMs<u32> for OldDelay { fn delay_ms(&mut self, ms: u32) { self.0.delay_millis(ms); } }
 
-    buffer[cursor..cursor + 2].copy_from_slice(&(topic.len() as u16).to_be_bytes());
-    cursor += 2;
-    buffer[cursor..cursor + topic.len()].copy_from_slice(topic.as_bytes());
-    cursor += topic.len();
+struct OldPin<'a>(OutputOpenDrain<'a>);
+impl<'a> embedded_hal::digital::v2::InputPin for OldPin<'a> {
+    type Error = core::convert::Infallible;
+    fn is_high(&self) -> Result<bool, Self::Error> { Ok(self.0.is_high()) }
+    fn is_low(&self) -> Result<bool, Self::Error> { Ok(self.0.is_low()) }
+}
+impl<'a> embedded_hal::digital::v2::OutputPin for OldPin<'a> {
+    type Error = core::convert::Infallible;
+    fn set_high(&mut self) -> Result<(), Self::Error> { self.0.set_high(); Ok(()) }
+    fn set_low(&mut self) -> Result<(), Self::Error> { self.0.set_low(); Ok(()) }
+}
 
-    buffer[cursor] = qos;
-    cursor += 1;
+macro_rules! driver_start {
+    ($in1:expr, $in2:expr, $in3:expr, $in4:expr) => {{
+        $in1.set_high(); $in2.set_low();
+        $in3.set_high(); $in4.set_low();
+    }};
+}
 
-    Some(cursor)
+macro_rules! driver_stop {
+    ($in1:expr, $in2:expr, $in3:expr, $in4:expr) => {{
+        $in1.set_low(); $in2.set_low();
+        $in3.set_low(); $in4.set_low();
+    }};
+}
+
+fn ads_config(channel: u8) -> [u8; 3] {
+    let mux: u16 = match channel {
+        0 => 0b100, 1 => 0b101, 2 => 0b110, 3 => 0b111, _ => 0b100,
+    };
+    let high: u8 = (0b1_000_000_1u8) | ((mux as u8) << 4);
+    let low: u8 = 0b1000_0011;
+    [ADS_REG_CONFIG, high, low]
+}
+
+fn ads_read_single(
+    i2c: &mut I2c<'_, esp_hal::Blocking>,
+    addr: u8,
+    channel: u8,
+    delay: &Delay,
+) -> Result<i16, esp_hal::i2c::master::Error> {
+    let cfg = ads_config(channel);
+    i2c.write(addr, &cfg)?;
+    delay.delay_millis(10);
+    i2c.write(addr, &[ADS_REG_CONVERT])?;
+    let mut buf = [0u8; 2];
+    i2c.read(addr, &mut buf)?;
+    Ok(i16::from_be_bytes(buf))
+}
+
+fn raw_to_mv(raw: i16) -> f32 {
+    (raw as f32) * 6144.0 / 32767.0
 }
 
 fn write_mqtt_publish<'a>(buffer: &'a mut [u8], topic: &str, payload: &[u8]) -> Option<&'a [u8]> {
     let remaining_length = 2usize.checked_add(topic.len())?.checked_add(payload.len())?;
+    if topic.len() > u16::MAX as usize || remaining_length > 268_435_455 { return None; }
+
     let mut cursor = 0;
-    buffer[cursor] = 0x30;
+    buffer[cursor] = 0x30; // QoS 0
     cursor += 1;
 
     let mut encoded_length = remaining_length as u32;
@@ -198,305 +193,280 @@ fn write_mqtt_publish<'a>(buffer: &'a mut [u8], topic: &str, payload: &[u8]) -> 
         if encoded_length == 0 { break; }
     }
 
-    let end = cursor.checked_add(2)?.checked_add(topic.len())?.checked_add(payload.len())?;
-    if end > buffer.len() { return None; }
-
     buffer[cursor..cursor + 2].copy_from_slice(&(topic.len() as u16).to_be_bytes());
     cursor += 2;
     buffer[cursor..cursor + topic.len()].copy_from_slice(topic.as_bytes());
     cursor += topic.len();
-    buffer[cursor..end].copy_from_slice(payload);
+    buffer[cursor..cursor + payload.len()].copy_from_slice(payload);
+    cursor += payload.len();
 
-    Some(&buffer[..end])
+    Some(&buffer[..cursor])
 }
 
-struct IncomingPublish<'a> {
-    topic: &'a str,
-    payload: &'a [u8],
-    packet_id: Option<u16>,
-}
-
-fn parse_mqtt_publish<'a>(data: &'a [u8]) -> Option<IncomingPublish<'a>> {
-    if data.is_empty() || (data[0] & 0xF0) != 0x30 {
-        return None;
-    }
-    let qos = (data[0] >> 1) & 0x03;
-    let mut cursor = 1;
-
-    let mut multiplier = 1u32;
-    let mut _remaining_len = 0u32;
-    loop {
-        if cursor >= data.len() { return None; }
-        let byte = data[cursor];
-        cursor += 1;
-        _remaining_len += ((byte & 0x7F) as u32) * multiplier;
-        multiplier *= 128;
-        if (byte & 0x80) == 0 { break; }
-    }
-
-    if cursor + 2 > data.len() { return None; }
-    let topic_len = u16::from_be_bytes([data[cursor], data[cursor + 1]]) as usize;
-    cursor += 2;
-
-    if cursor + topic_len > data.len() { return None; }
-    let topic = core::str::from_utf8(&data[cursor..cursor + topic_len]).ok()?;
-    cursor += topic_len;
-
-    let packet_id = if qos > 0 {
-        if cursor + 2 > data.len() { return None; }
-        let pid = u16::from_be_bytes([data[cursor], data[cursor + 1]]);
-        cursor += 2;
-        Some(pid)
-    } else {
-        None
-    };
-
-    let payload = &data[cursor..];
-    Some(IncomingPublish { topic, payload, packet_id })
-}
-
+// =========================================================
+// TASKS JARINGAN & MQTT (ANTI-STUCK)
+// =========================================================
 #[embassy_executor::task]
 async fn net_task(stack: &'static embassy_net::Stack<WifiDevice<'static, WifiStaDevice>>) -> ! {
     stack.run().await
 }
 
-// =========================================================
-// TASK UTAMA: TELEMETRI & OTA HANDLER
-// =========================================================
 #[embassy_executor::task]
 async fn mqtt_task(
     stack: &'static embassy_net::Stack<WifiDevice<'static, WifiStaDevice>>,
     mut wifi_controller: WifiController<'static>,
+    _sha: SHA,
 ) -> ! {
-    println!("\x1b[36m[*] Network Task aktif...\x1b[0m");
+    println!(">>> Network task started");
     wifi_controller.start().unwrap();
-
     loop {
-        println!("\x1b[33m[WIFI]\x1b[0m Menyambungkan ke: \x1b[1m{}\x1b[0m ...", WIFI_SSID);
         match wifi_controller.connect_async().await {
-            Ok(()) => {
-                println!("\x1b[32m[WIFI] Terhubung!\x1b[0m");
-                break;
+            Ok(()) => { println!("[WIFI] Connected to Hotspot!"); break; }
+            Err(_) => {
+                println!("[WIFI] Retrying connect...");
+                Timer::after(Duration::from_secs(2)).await;
             }
-            Err(_) => Timer::after(Duration::from_millis(2000)).await,
         }
     }
 
-    print!("\x1b[33m[DHCP]\x1b[0m Menunggu IP Address...");
     stack.wait_config_up().await;
-    println!(" \x1b[32m[SIAP]\x1b[0m");
+    println!("[DHCP] Ready");
 
     let addresses = match stack.dns_query(MQTT_HOST, embassy_net::dns::DnsQueryType::A).await {
         Ok(addr) => addr,
-        Err(_) => loop { Timer::after(Duration::from_secs(5)).await; },
+        Err(_) => loop { Timer::after(Duration::from_secs(3)).await; },
     };
 
     let broker_ip = match addresses.first() {
         Some(IpAddress::Ipv4(address)) => IpAddress::Ipv4(address.clone()),
-        _ => loop { Timer::after(Duration::from_secs(5)).await; },
+        _ => loop { Timer::after(Duration::from_secs(3)).await; },
     };
 
-    // Buffer 16KB untuk menampung aliran paket
-    let mut socket_rx_buffer = [0u8; 16384];
-    let mut tx_buffer = [0u8; 2048];
-    let mut packet_buffer = [0u8; 4096];
+    let tcp_rx: &'static mut [u8; 4096] = unsafe { &mut *core::ptr::addr_of_mut!(TCP_RX_BUF) };
+    let tcp_tx: &'static mut [u8; 4096] = unsafe { &mut *core::ptr::addr_of_mut!(TCP_TX_BUF) };
+    let mut packet_buffer = [0u8; 1024];
     let mut publish_buffer = [0u8; 1024];
-    let mut socket = TcpSocket::new(stack, &mut socket_rx_buffer, &mut tx_buffer);
-
-    if socket.connect((broker_ip, MQTT_PORT)).await.is_err() {
-        println!("\x1b[31m[TCP] Gagal konek ke port 1883!\x1b[0m");
-        loop { Timer::after(Duration::from_secs(5)).await; }
-    }
-
-    let mut connect_buffer = [0u8; 256];
-    let connect_packet_len = build_mqtt_connect_packet(&mut connect_buffer, DEVICE_ID).unwrap();
-    let _ = socket.write(&connect_buffer[..connect_packet_len]).await;
-    let _ = socket.read(&mut packet_buffer).await;
-
-    println!("\n\x1b[32;1mMQTT connected!\x1b[0m");
-
-    // SUBSCRIBE DENGAN QoS 1 (FLOW CONTROL AKTIF)
-    let ota_topics = [
-        "enose/ESP32-001/ota/start",
-        "enose/ESP32-001/ota/chunk",
-        "enose/ESP32-001/ota/complete",
-    ];
-
-    for (idx, topic) in ota_topics.iter().enumerate() {
-        let mut sub_buf = [0u8; 256];
-        if let Some(sub_len) = build_mqtt_subscribe(&mut sub_buf, topic, 1u8, (idx + 1) as u16) {
-            let _ = socket.write(&sub_buf[..sub_len]).await;
-            let _ = socket.flush().await;
-            println!("Subscribed to {}", topic);
-            Timer::after(Duration::from_millis(100)).await;
-        }
-    }
-
-    println!("\x1b[32;1m>>> SISTEM SIAP: TELEMETRI & FLOW CONTROL OTA AKTIF! <<<\x1b[0m\n");
-
     let mut sample_id = 1u32;
-    let mut counter = 0u32;
-    let mut last_telemetry = Instant::now();
-    let mut ota_updater: Option<ota::OtaUpdater> = None;
-    let mut total_chunks_received = 0u32;
 
     loop {
-        // =========================================================
-        // HANDLE INCOMING OTA MESSAGES DENGAN FLOW CONTROL (PUBACK)
-        // =========================================================
-        match embassy_time::with_timeout(Duration::from_millis(100), socket.read(&mut packet_buffer)).await {
-            Ok(Ok(n)) if n > 0 => {
-                if let Some(pub_msg) = parse_mqtt_publish(&packet_buffer[..n]) {
-                    // A. KETIKA TERIMA OTA START: PAUSE TELEMETRI
-                    if pub_msg.topic.ends_with("/ota/start") {
-                        println!("\n\x1b[33;1mOTA: Received START message (Pengiriman telemetri di-pause)\x1b[0m");
-                        ota_updater = Some(ota::OtaUpdater::new());
-                        total_chunks_received = 0;
-                    }
-                    // B. KETIKA TERIMA OTA CHUNK
-                    else if pub_msg.topic.ends_with("/ota/chunk") {
-                        if let Some(updater) = &mut ota_updater {
-                            let (chunk_id, chunk_data) = if pub_msg.payload.len() > 2 {
-                                let cid = u16::from_be_bytes([pub_msg.payload[0], pub_msg.payload[1]]);
-                                (cid, &pub_msg.payload[2..])
-                            } else {
-                                (total_chunks_received as u16, pub_msg.payload)
-                            };
+        let mut socket = TcpSocket::new(stack, &mut tcp_rx[..], &mut tcp_tx[..]);
+        socket.set_timeout(Some(Duration::from_secs(10)));
 
-                            total_chunks_received += 1;
-                            let _ = updater.write_chunk(chunk_data);
-
-                            // HITUNG PERSENTASE PROGRESS
-                            let mut percent = ((chunk_id as f32) / (TOTAL_EXPECTED_CHUNKS as f32)) * 100.0;
-                            if percent > 100.0 { percent = 100.0; }
-
-                            println!(
-                                "\x1b[36m[PROGRESS: {:5.1}%]\x1b[0m Chunk \x1b[1m{:03}\x1b[0m / {} (Total: {})",
-                                percent, chunk_id, TOTAL_EXPECTED_CHUNKS, total_chunks_received
-                            );
-
-                            // AUTO-REBOOT JIKA SUDAH SAMPAI CHUNK TERAKHIR
-                            if chunk_id >= (TOTAL_EXPECTED_CHUNKS as u16 - 2) {
-                                println!("\n\x1b[32;1mOTA: [100.0%] Seluruh chunks lengkap! Memperbarui otadata...\x1b[0m");
-                                if let Some(mut upd) = ota_updater.take() {
-                                    let _ = upd.finalize_and_switch();
-                                    println!("\x1b[32;1mOTA: Flash complete!\x1b[0m");
-                                    println!("\x1b[33;1mOTA: Rebooting ESP32 sekarang...\x1b[0m");
-                                    Timer::after(Duration::from_millis(1000)).await;
-                                    esp_hal::reset::software_reset();
-                                }
-                            }
-                        }
-                    }
-                    // C. KETIKA TERIMA OTA COMPLETE
-                    else if pub_msg.topic.ends_with("/ota/complete") {
-                        println!("\n\x1b[32;1mOTA: Received COMPLETE message! Memperbarui otadata...\x1b[0m");
-                        if let Some(mut updater) = ota_updater.take() {
-                            let _ = updater.finalize_and_switch();
-                            println!("\x1b[32;1mOTA: Flash complete!\x1b[0m");
-                            println!("\x1b[33;1mOTA: Rebooting ESP32 sekarang...\x1b[0m");
-                            Timer::after(Duration::from_millis(1000)).await;
-                            esp_hal::reset::software_reset();
-                        }
-                    }
-
-                    // BALAS PUBACK LANGSUNG & FLUSH KE SERVER AGAR SERVER MENGIRIM CHUNK BERIKUTNYA
-                    if let Some(pid) = pub_msg.packet_id {
-                        let puback = [0x40, 0x02, (pid >> 8) as u8, (pid & 0xFF) as u8];
-                        let _ = socket.write(&puback).await;
-                        let _ = socket.flush().await; // <-- WAJIB: LANGSUNG KIRIM KE SERVER
-                    }
-                }
-            }
-            Ok(Ok(0)) => {
-                // Broker menutup koneksi
-                println!("\x1b[31m[SOCKET] Terputus dari Mosquitto broker! Reconnecting...\x1b[0m");
-                socket.abort();
-                let _ = socket.connect((broker_ip, MQTT_PORT)).await;
-            }
-            _ => {}
+        if socket.connect((broker_ip, MQTT_PORT)).await.is_err() {
+            println!("[MQTT] TCP connect failed, retry in 3s...");
+            Timer::after(Duration::from_secs(3)).await;
+            continue;
         }
 
-        // =========================================================
-        // KIRIM TELEMETRI (HANYA JIKA TIDAK SEDANG OTA)
-        // =========================================================
-        if ota_updater.is_none() && last_telemetry.elapsed() >= Duration::from_secs(DEFAULT_INTERVAL_SECONDS as u64) {
-            last_telemetry = Instant::now();
-            counter = counter.wrapping_add(1);
-            let wave = ((counter % 40) as f32) * 5.0;
+        let mut client: MqttClient<4096> = MqttClient::new();
+        let connect_pkt = match client.connect(DEFAULT_DEVICE_ID, None) {
+            Ok(pkt) => pkt,
+            Err(_) => { Timer::after(Duration::from_secs(2)).await; continue; }
+        };
 
-            let features: [f32; 8] = [
-                450.2 + wave, 623.1 + (wave * 2.0), 789.5 + (wave * 1.1), 412.8 + (wave * 1.3),
-                556.3 + (wave * 1.5), 601.7 + (wave * 0.8), 445.9 + (wave * 0.9), 523.4 + (wave * 1.2),
-            ];
+        if !socket_send(&mut socket, connect_pkt).await {
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
 
-            let (predicted_class, confidence, grade) = TinyMLClassifier::predict(&features);
-            let score_val = 85.5f32;
-            let accuracy_val = 92.3f32;
+        let connack_len = match with_timeout(Duration::from_secs(5), socket.read(&mut packet_buffer)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => {
+                println!("[MQTT] Timeout CONNACK, reconnecting...");
+                Timer::after(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        if client.receive_packet(&packet_buffer[..connack_len], |_, _, _| {}).is_err() {
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
+
+        println!("==================================================");
+        println!("[MQTT] Handshake Sukses! Mulai Streaming ke 5C...");
+        println!("==================================================");
+
+        loop {
+            let sensor = unsafe { SHARED_SENSOR };
+
+            let (gas_name, conf, score) = if sensor.mq135 > 1500.0 || sensor.tgs2602 > 1500.0 {
+                ("Etanol", 0.92, 92.0)
+            } else if sensor.tgs2611 > 1200.0 || sensor.mq6 > 1000.0 {
+                ("Amonia", 0.86, 86.0)
+            } else {
+                ("Aseton", 0.89, 89.0)
+            };
 
             let mut payload: String<512> = String::new();
             let _ = write!(
                 payload,
-                "{{\"sample_id\":{},\"score\":{:.1},\"accuracy\":{:.1},\"predicted_class\":\"{}\",\"confidence\":{:.2},\"grade\":\"{}\",\"device_id\":\"{}\",\"features\":[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}]}}",
-                sample_id, score_val, accuracy_val, predicted_class, confidence, grade, DEVICE_ID,
-                features[0], features[1], features[2], features[3], features[4], features[5], features[6], features[7]
+                "{{\"sample_id\":0,\"score\":{:.1},\"accuracy\":{:.1},\"predicted_class\":\"{}\",\"confidence\":{:.2},\"grade\":\"high_grade\",\"source\":\"mqtt_p2\",\"device_id\":\"{}\",\"features\":[{:.2},0.03,0.02,0.02,0.01,0.01],\"captured_at\":\"2026-12-17T18:00:00Z\"}}",
+                score,
+                score,
+                gas_name,
+                conf,
+                DEFAULT_DEVICE_ID,
+                conf
             );
 
             if let Some(packet) = write_mqtt_publish(&mut publish_buffer, MQTT_TELEMETRY_TOPIC, payload.as_bytes()) {
-                let _ = socket.write(packet).await;
-                println!("measurement {} published [Grade: {}]", sample_id, grade);
+                // DIJAMIN TIDAK FREEZE: Diberi batas waktu 4 detik untuk socket_send
+                let send_res = with_timeout(Duration::from_secs(4), socket_send(&mut socket, packet)).await;
+                match send_res {
+                    Ok(true) => {
+                        println!(">>> [BERHASIL TERKIRIM] Sample {} -> Gas: {} ({:.1}%)", sample_id, gas_name, score);
+                    }
+                    _ => {
+                        println!("[MQTT] Gagal kirim atau timeout jaringan! Menyambung ulang...");
+                        break;
+                    }
+                }
             }
 
             sample_id = if sample_id >= MAX_SAMPLE_ID { 1 } else { sample_id + 1 };
+            
+            // JEDA BERKALA ANTAR PENGIRIMAN (5 DETIK)
+            Timer::after(Duration::from_secs(DEFAULT_INTERVAL_SECONDS as u64)).await;
         }
+
+        Timer::after(Duration::from_secs(2)).await;
     }
 }
 
 // =========================================================
-// ENTRY POINT
+// MAIN ENTRY POINT
 // =========================================================
 #[main]
 async fn main(spawner: Spawner) -> ! {
+    println!("boot: starting E-Nose application");
     init_heap();
-    let peripherals = esp_hal::init(HalConfig::default());
-    let _delay = Delay::new();
 
-    println!("\n=================================================");
-    println!("   E-NOSE COFFEE CLASSIFIER - {}", FIRMWARE_VERSION);
-    println!("=================================================\n");
+    let peripherals = esp_hal::init(HalConfig::default());
+    let delay = Delay::new();
+
+    let mut i2c = I2c::new(peripherals.I2C0, I2cConfig::default())
+        .with_sda(peripherals.GPIO8)
+        .with_scl(peripherals.GPIO9);
+
+    let mut in1_a = Output::new(peripherals.GPIO5, Level::Low);
+    let mut in2_a = Output::new(peripherals.GPIO17, Level::Low);
+    let mut in3_a = Output::new(peripherals.GPIO14, Level::Low);
+    let mut in4_a = Output::new(peripherals.GPIO1, Level::Low);
+
+    let mut in1_b = Output::new(peripherals.GPIO16, Level::Low);
+    let mut in2_b = Output::new(peripherals.GPIO4, Level::Low);
+    let mut in3_b = Output::new(peripherals.GPIO45, Level::Low);
+    let mut in4_b = Output::new(peripherals.GPIO2, Level::Low);
+
+    driver_stop!(in1_a, in2_a, in3_a, in4_a);
+    driver_stop!(in1_b, in2_b, in3_b, in4_b);
+
+    let dht1_io = OutputOpenDrain::new(peripherals.GPIO10, Level::High, Pull::Up);
+    let mut dht1_pin = OldPin(dht1_io);
+
+    let dht2_io = OutputOpenDrain::new(peripherals.GPIO11, Level::High, Pull::Up);
+    let mut dht2_pin = OldPin(dht2_io);
 
     let embassy_timers = TimerGroup::new(peripherals.TIMG1);
     esp_hal_embassy::init(embassy_timers.timer0);
 
     let wifi_timers = TimerGroup::new(peripherals.TIMG0);
+    let rng = Rng::new(peripherals.RNG);
     let wifi_init = WIFI_INIT.init(
-        esp_wifi::init(wifi_timers.timer0, Rng::new(peripherals.RNG), peripherals.RADIO_CLK).unwrap(),
+        esp_wifi::init(wifi_timers.timer0, rng, peripherals.RADIO_CLK).unwrap(),
     );
 
-    let client_config = ClientConfiguration {
-        ssid: WIFI_SSID.try_into().unwrap(),
-        password: WIFI_PASSWORD.try_into().unwrap(),
-        auth_method: AuthMethod::WPA2Personal,
+    let wifi_config = ClientConfiguration {
+        ssid: "2".try_into().unwrap(),
+        password: "12345678".try_into().unwrap(),
         ..Default::default()
     };
-
-    let (wifi_device, mut wifi_controller) =
-        esp_wifi::wifi::new_with_mode(wifi_init, peripherals.WIFI, WifiStaDevice).unwrap();
-    wifi_controller.set_configuration(&Configuration::Client(client_config)).unwrap();
+    let (wifi_device, wifi_controller) =
+        esp_wifi::wifi::new_with_config(wifi_init, peripherals.WIFI, wifi_config).unwrap();
 
     static STACK: static_cell::StaticCell<embassy_net::Stack<WifiDevice<'static, WifiStaDevice>>> =
         static_cell::StaticCell::new();
-    let stack = STACK.init(embassy_net::Stack::new(
+    let net_config = Config::dhcpv4(Default::default());
+    let seed = 1234;
+    let stack = &*STACK.init(embassy_net::Stack::new(
         wifi_device,
-        Config::dhcpv4(Default::default()),
+        net_config,
         NET_RESOURCES.init(StackResources::new()),
-        0x1234_5678,
+        seed,
     ));
 
     spawner.spawn(net_task(stack)).unwrap();
-    spawner.spawn(mqtt_task(stack, wifi_controller)).unwrap();
+    spawner.spawn(mqtt_task(stack, wifi_controller, peripherals.SHA)).unwrap();
+
+    let mut elapsed_ticks = 0u64;
+    let running = true;
+    let mut last_read_ms = Instant::now().as_millis();
 
     loop {
-        Timer::after(Duration::from_secs(3600)).await;
+        let now = Instant::now().as_millis();
+
+        if now.saturating_sub(last_read_ms) >= 1000 {
+            if running {
+                elapsed_ticks += 1;
+            }
+
+            let mut old_delay = OldDelay(Delay::new());
+            let mut temp1 = 0.0;
+            let mut hum1 = 0.0;
+            let mut temp2 = 0.0;
+            let mut hum2 = 0.0;
+
+            if let Ok(reading) = dht22::Reading::read(&mut old_delay, &mut dht1_pin) {
+                temp1 = reading.temperature;
+                hum1 = reading.relative_humidity;
+            }
+            if let Ok(reading) = dht22::Reading::read(&mut old_delay, &mut dht2_pin) {
+                temp2 = reading.temperature;
+                hum2 = reading.relative_humidity;
+            }
+
+            let mq6     = raw_to_mv(ads_read_single(&mut i2c, ADS1_ADDR, 0, &delay).unwrap_or(0));
+            let mq135   = raw_to_mv(ads_read_single(&mut i2c, ADS1_ADDR, 1, &delay).unwrap_or(0));
+            let mq3     = raw_to_mv(ads_read_single(&mut i2c, ADS1_ADDR, 2, &delay).unwrap_or(0));
+            let mq7     = raw_to_mv(ads_read_single(&mut i2c, ADS1_ADDR, 3, &delay).unwrap_or(0));
+            let tgs2611 = raw_to_mv(ads_read_single(&mut i2c, ADS2_ADDR, 0, &delay).unwrap_or(0));
+            let tgs2602 = raw_to_mv(ads_read_single(&mut i2c, ADS2_ADDR, 1, &delay).unwrap_or(0));
+            let tgs2600 = raw_to_mv(ads_read_single(&mut i2c, ADS2_ADDR, 2, &delay).unwrap_or(0));
+            let tgs2620 = raw_to_mv(ads_read_single(&mut i2c, ADS2_ADDR, 3, &delay).unwrap_or(0));
+
+            unsafe {
+                SHARED_SENSOR = SensorData {
+                    mq6, mq135, mq3, mq7,
+                    tgs2611, tgs2602, tgs2600, tgs2620,
+                    dht1_temp: temp1, dht1_hum: hum1,
+                    dht2_temp: temp2, dht2_hum: hum2,
+                };
+            }
+
+            if running {
+                if elapsed_ticks >= 1 && elapsed_ticks <= 70 {
+                    driver_stop!(in1_a, in2_a, in3_a, in4_a);
+                    driver_stop!(in1_b, in2_b, in3_b, in4_b);
+                } else if elapsed_ticks >= 71 && elapsed_ticks <= 170 {
+                    driver_start!(in1_a, in2_a, in3_a, in4_a);
+                    driver_stop!(in1_b, in2_b, in3_b, in4_b);
+                } else if elapsed_ticks >= 171 && elapsed_ticks <= 230 {
+                    driver_stop!(in1_a, in2_a, in3_a, in4_a);
+                    driver_stop!(in1_b, in2_b, in3_b, in4_b);
+                } else if elapsed_ticks >= 231 && elapsed_ticks <= 360 {
+                    driver_stop!(in1_a, in2_a, in3_a, in4_a);
+                    driver_start!(in1_b, in2_b, in3_b, in4_b);
+                } else if elapsed_ticks > 360 {
+                    elapsed_ticks = 0;
+                    driver_stop!(in1_a, in2_a, in3_a, in4_a);
+                    driver_stop!(in1_b, in2_b, in3_b, in4_b);
+                }
+            }
+
+            last_read_ms = now;
+        }
+
+        Timer::after(Duration::from_millis(50)).await;
     }
 }
